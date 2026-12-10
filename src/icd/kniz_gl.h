@@ -24,6 +24,8 @@ namespace kniz::gl {
 using Enum = unsigned int;
 using Uint = unsigned int;
 using Int = int;
+using Int64 = long long int;
+using Uint64 = unsigned long long int;
 using Float = float;
 using Size = int;
 using SizePtr = std::ptrdiff_t;
@@ -84,6 +86,20 @@ struct ContextInfo {
   // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, which bounds the texture-unit
   // namespace the same way GL_MAX_*_BUFFER_BINDINGS bounds the buffer ones.
   int max_texture_units = 0;
+
+  // GL_SAMPLES_PASSED queries, the honest home for a precise Vulkan occlusion
+  // query.  Core in GL 1.5, so this is a broken-stack detector rather than a
+  // real availability gate, but checked for the same reason as the rest.
+  bool occlusion_query_capable = false;
+
+  // Timer queries: glQueryCounter with the GL_TIMESTAMP target and the 64-bit
+  // result reads arrived together in 3.3.  `timestamp_bits` is the counter
+  // width reported to applications as timestampValidBits.  GL keeps its own
+  // answer to GL_QUERY_COUNTER_BITS behind a pname this stack refuses, so
+  // this is the specification's minimum for a conformant timer counter (see
+  // kMinTimestampCounterBits) rather than the hardware's precise figure.
+  bool timestamp_query_capable = false;
+  int timestamp_bits = 0;
 
   // Whether this context can present to a window: an EGL display that creates
   // window surfaces and a config that supports them.  False on the surfaceless
@@ -362,6 +378,23 @@ struct Functions {
   // looking at a window.
   void (*ReadPixels)(Int x, Int y, Size width, Size height, Enum format,
                      Enum type, void* pixels) = nullptr;
+
+  // ---- M4: queries ---------------------------------------------------------
+  //
+  // A Vulkan query is a slot in a pool whose result a draw brackets.  GL query
+  // objects bracket draws the same way (begin before, end after), which is what
+  // makes the lowering thin.  The three Get* variants exist because Vulkan lets
+  // the application choose the result width (32 or 64 bits) and the availability
+  // word has to be a plain Int read on some stacks.
+  void (*GenQueries)(Size n, Uint* ids) = nullptr;
+  void (*DeleteQueries)(Size n, const Uint* ids) = nullptr;
+  void (*BeginQuery)(Enum target, Uint id) = nullptr;
+  void (*EndQuery)(Enum target) = nullptr;
+  void (*QueryCounter)(Uint id, Enum target) = nullptr;
+  void (*GetQueryObjectiv)(Uint id, Enum pname, Int* params) = nullptr;
+  void (*GetQueryObjectuiv)(Uint id, Enum pname, Uint* params) = nullptr;
+  void (*GetQueryObjecti64v)(Uint id, Enum pname, Int64* params) = nullptr;
+  void (*GetQueryObjectui64v)(Uint id, Enum pname, Uint64* params) = nullptr;
 };
 
 extern Functions f;
@@ -544,5 +577,24 @@ inline constexpr Enum kAlways = 0x0207;
 inline constexpr Enum kCcw = 0x0901;
 inline constexpr Enum kCw = 0x0900;
 inline constexpr Uint kNone = 0;
+
+// ---- M4: queries ------------------------------------------------------------
+//
+// Query objects: targets, one result word and one availability word.  The
+// counters are 32- and 64-bit result reads, which arrive as four separate
+// tokens rather than as a parameter on one call.  Same rule as every block
+// above: transcribed from /usr/include/GL/glcorearb.h, never from memory.
+
+inline constexpr Enum kSamplesPassed = 0x8914;
+inline constexpr Enum kTimestamp = 0x8E28;
+inline constexpr Enum kQueryResult = 0x8866;
+inline constexpr Enum kQueryResultAvailable = 0x8867;
+
+// The width ARB_timer_query guarantees for a timestamp counter.  GL's own
+// GL_QUERY_COUNTER_BITS pname answers GL_INVALID_ENUM on the stacks Kniz runs
+// on, so this floor -- which the specification puts on every conformant
+// implementation -- is what timestampValidBits reports instead of a width
+// nobody would say.  Less than the hardware may keep, and stated as such.
+inline constexpr int kMinTimestampCounterBits = 30;
 
 }  // namespace kniz::gl

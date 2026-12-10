@@ -159,6 +159,205 @@ void replay_push_constants(const RecordedCommand& command) {
                        static_cast<uint32_t>(command.bytes.size()));
 }
 
+// The M4 replays.  Events change the pool's state at the point in the stream
+// where they sit, exactly as Vulkan's command-buffer semantics say, and a
+// host vkSetEvent happening before or after the submission flips the same
+// boolean, so the two halves of an event's lifecycle interleave correctly by
+// construction rather than by bookkeeping.
+void replay_set_event(const RecordedCommand& command) {
+  if (command.event == nullptr)
+    return;
+  command.event->signaled = true;
+}
+
+void replay_reset_event(const RecordedCommand& command) {
+  if (command.event == nullptr)
+    return;
+  command.event->signaled = false;
+}
+
+void replay_wait_events(const RecordedCommand& command) {
+  for (Event* event : command.events) {
+    if (event != nullptr && !event->signaled) {
+      // A real queue blocks here until vkSetEvent signals the event from
+      // another thread.  Replay has already executed everything following by
+      // the time this command is reached, so blocking would deadlock the
+      // application against itself, and continuing records the divergence
+      // where the application can read it.
+      KNIZ_WARN("vkCmdWaitEvents replayed while its event is unset: everything "
+                "after the wait has already executed, because submission in "
+                "Kniz is synchronous (see DESIGN.md)");
+      break;
+    }
+  }
+}
+
+// Queries.  The GL names a pool's slots carry are refreshed by resets, so an
+// unborn slot reports no results rather than whatever the implementation
+// returns for a query that has never run.
+void replay_reset_query_pool(const RecordedCommand& command) {
+  QueryPool* pool = command.pool;
+  if (pool == nullptr)
+    return;
+  for (uint32_t i = 0; i < command.query_count; ++i) {
+    const uint32_t slot = command.query_index + i;
+    if (slot >= pool->query_count)
+      return;  // validated at record time; here only a defensive bail
+    if (pool->entries[slot] != 0)
+      gl::f.DeleteQueries(1, &pool->entries[slot]);
+    pool->entries[slot] = 0;
+    pool->armed[slot] = false;
+  }
+}
+
+void replay_begin_query(const RecordedCommand& command) {
+  QueryPool* pool = command.pool;
+  if (pool == nullptr || command.query_index >= pool->query_count)
+    return;
+  if (pool->entries[command.query_index] == 0) {
+    gl::f.GenQueries(1, &pool->entries[command.query_index]);
+  }
+  gl::f.BeginQuery(pool->target, pool->entries[command.query_index]);
+}
+
+void replay_end_query(const RecordedCommand& command) {
+  QueryPool* pool = command.pool;
+  if (pool == nullptr || command.query_index >= pool->query_count)
+    return;
+  gl::f.EndQuery(pool->target);
+  pool->armed[command.query_index] = true;
+}
+
+void replay_write_timestamp(const RecordedCommand& command) {
+  QueryPool* pool = command.pool;
+  if (pool == nullptr || command.query_index >= pool->query_count)
+    return;
+  if (pool->entries[command.query_index] == 0) {
+    gl::f.GenQueries(1, &pool->entries[command.query_index]);
+  }
+  gl::f.QueryCounter(pool->entries[command.query_index],
+                     static_cast<gl::Enum>(gl::kTimestamp));
+  pool->armed[command.query_index] = true;
+}
+
+// One slot's words as Vulkan wants them written: the result, plus an
+// availability word when the flags ask for one, both at the result width the
+// flags chose (8 or 16 bytes in total).
+struct QueryWords {
+  uint64_t result = 0;
+  uint64_t availability = 0;
+  bool available = false;
+};
+
+void pack_query_slot(const QueryWords& words, bool use_64, bool with_availability,
+                     uint8_t* out) {
+  if (use_64) {
+    const uint64_t result = words.result;
+    std::memcpy(out, &result, 8);
+    if (with_availability) {
+      const uint64_t availability = words.availability;
+      std::memcpy(out + 8, &availability, 8);
+    }
+  } else {
+    const uint32_t result = static_cast<uint32_t>(words.result);
+    std::memcpy(out, &result, 4);
+    if (with_availability) {
+      const uint32_t availability =
+          static_cast<uint32_t>(words.availability);
+      std::memcpy(out + 4, &availability, 4);
+    }
+  }
+}
+
+// Reads one slot.  `blocking` is the WAIT bit: GL's GL_QUERY_RESULT read
+// blocks until the counter is written, which is exactly what the Vulkan flag
+// means at that point in the stream.  A slot that was never armed (never run,
+// or reset since) reports unavailable without touching GL, because reading a
+// GL query object that was never begun is an error rather than an answer.
+bool read_query_slot(QueryPool* pool, uint32_t slot, bool blocking, bool use_64,
+                     QueryWords* out) {
+  if (!pool->armed[slot]) {
+    out->available = false;
+    out->result = 0;
+    out->availability = 0;
+    return false;
+  }
+
+  const bool blocking64 = blocking && use_64;
+  const bool blocking32 = blocking && !use_64;
+  if (blocking64) {
+    gl::Uint64 value = 0;
+    gl::f.GetQueryObjectui64v(pool->entries[slot],
+                              static_cast<gl::Enum>(gl::kQueryResult), &value);
+    out->result = value;
+    out->available = true;
+  } else if (blocking32) {
+    gl::Uint value = 0;
+    gl::f.GetQueryObjectuiv(pool->entries[slot],
+                            static_cast<gl::Enum>(gl::kQueryResult), &value);
+    out->result = value;
+    out->available = true;
+  } else {
+    gl::Uint flags = 0;
+    gl::f.GetQueryObjectuiv(pool->entries[slot],
+                            static_cast<gl::Enum>(gl::kQueryResultAvailable),
+                            &flags);
+    if (flags != 0) {
+      if (use_64) {
+        gl::Uint64 value = 0;
+        gl::f.GetQueryObjectui64v(
+            pool->entries[slot], static_cast<gl::Enum>(gl::kQueryResult),
+            &value);
+        out->result = value;
+      } else {
+        gl::Uint value = 0;
+        gl::f.GetQueryObjectuiv(pool->entries[slot],
+                                static_cast<gl::Enum>(gl::kQueryResult),
+                                &value);
+        out->result = value;
+      }
+    }
+    out->available = flags != 0;
+  }
+  out->availability = out->available ? 1 : 0;
+  return out->available;
+}
+
+// Copies query results into a GL buffer at the point in the stream where the
+// command sits, so a submission that copies and then reads back sees the
+// values Vulkan says it should.  Slots that are unavailable with no WAIT bit
+// get availability 0 and no result word change, which is exactly what Vulkan
+// specifies for that case.
+void replay_copy_query_pool_results(const RecordedCommand& command) {
+  QueryPool* pool = command.pool;
+  Buffer* dst = command.dst;
+  if (pool == nullptr || dst == nullptr)
+    return;
+
+  const bool use_64 = (command.result_flags & VK_QUERY_RESULT_64_BIT) != 0;
+  const bool with_availability =
+      (command.result_flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+  const bool wait = (command.result_flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
+  const uint64_t word_size = use_64 ? 8 : 4;
+  const uint64_t slot_size = word_size * (with_availability ? 2 : 1);
+  const uint64_t stride = command.stride != 0 ? command.stride : slot_size;
+
+  uint8_t bytes[16] = {};
+  gl::f.BindBuffer(gl::kArrayBuffer, dst->gl_name);
+  for (uint32_t i = 0; i < command.query_count; ++i) {
+    const uint32_t slot = command.query_index + i;
+    if (slot >= pool->query_count)
+      break;
+    QueryWords words;
+    read_query_slot(pool, slot, wait, use_64, &words);
+    pack_query_slot(words, use_64, with_availability, bytes);
+    gl::f.BufferSubData(gl::kArrayBuffer,
+                        static_cast<gl::IntPtr>(command.offset + i * stride),
+                        gl::as_size_ptr(slot_size), bytes);
+  }
+  gl::f.BindBuffer(gl::kArrayBuffer, 0);
+}
+
 void replay(const CommandBuffer& cmd) {
   // Push constants are command buffer state that Vulkan leaves undefined at the
   // start of a recording, and their GL home is a buffer that outlives the
@@ -209,6 +408,30 @@ void replay(const CommandBuffer& cmd) {
       case RecordedCommand::Kind::PushConstants:
         replay_push_constants(command);
         break;
+      case RecordedCommand::Kind::SetEvent:
+        replay_set_event(command);
+        break;
+      case RecordedCommand::Kind::ResetEvent:
+        replay_reset_event(command);
+        break;
+      case RecordedCommand::Kind::WaitEvents:
+        replay_wait_events(command);
+        break;
+      case RecordedCommand::Kind::BeginQuery:
+        replay_begin_query(command);
+        break;
+      case RecordedCommand::Kind::EndQuery:
+        replay_end_query(command);
+        break;
+      case RecordedCommand::Kind::WriteTimestamp:
+        replay_write_timestamp(command);
+        break;
+      case RecordedCommand::Kind::ResetQueryPool:
+        replay_reset_query_pool(command);
+        break;
+      case RecordedCommand::Kind::CopyQueryPoolResults:
+        replay_copy_query_pool_results(command);
+        break;
     }
   }
 }
@@ -227,6 +450,10 @@ void clear_recording_state(CommandBuffer* cmd) {
   cmd->vertex_buffers.clear();
   cmd->index_buffer = nullptr;
   cmd->index_offset = 0;
+
+  cmd->query_shadow.clear();
+  cmd->active_query_pool = nullptr;
+  cmd->active_query_index = 0;
   cmd->index_type = VK_INDEX_TYPE_UINT16;
 
   cmd->active_framebuffer = nullptr;
@@ -1496,6 +1723,628 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice deviceHandle,
             fenceCount - signaled, fenceCount);
   (void)timeout;
   return VK_TIMEOUT;
+}
+
+// ---------------------------------------------------------------------------
+// Events (M4)
+//
+// An event is the one synchronisation object whose state the application
+// inspects and changes from the host, so it is a real boolean.  Host entry
+// points take effect immediately, as the specification says they do; the
+// command half is recorded and replayed in order like every other command.
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateEvent(
+    VkDevice deviceHandle, const VkEventCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkEvent* pEvent) {
+  (void)pAllocator;
+  if (pEvent == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  *pEvent = VK_NULL_HANDLE;
+
+  Device* device = from_handle(deviceHandle);
+  if (device == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  if (pCreateInfo != nullptr && pCreateInfo->flags != 0) {
+    KNIZ_ERR("event creation flags 0x%x are not implemented",
+             static_cast<unsigned>(pCreateInfo->flags));
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+
+  Event* event = new (std::nothrow) Event();
+  if (event == nullptr)
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+  event->device = device;
+  // An event with no flags is created unsignaled; the
+  // VK_EVENT_CREATE_SIGNALED_BIT does not exist, so there is no flag case.
+  event->signaled = false;
+
+  *pEvent = to_handle(event);
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL DestroyEvent(VkDevice deviceHandle,
+                                        VkEvent eventHandle,
+                                        const VkAllocationCallbacks* pAllocator) {
+  (void)pAllocator;
+  if (from_handle(deviceHandle) == nullptr)
+    return;
+  delete from_handle(eventHandle);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GetEventStatus(VkDevice deviceHandle,
+                                              VkEvent eventHandle) {
+  if (from_handle(deviceHandle) == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  Event* event = from_handle(eventHandle);
+  if (event == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  // The whole point of an event, and the reason it has state a semaphore
+  // does not: the application asks and the host answers.
+  return event->signaled ? VK_EVENT_SET : VK_EVENT_RESET;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL SetEvent(VkDevice deviceHandle,
+                                        VkEvent eventHandle) {
+  if (from_handle(deviceHandle) == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  Event* event = from_handle(eventHandle);
+  if (event == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  event->signaled = true;
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ResetEvent(VkDevice deviceHandle,
+                                          VkEvent eventHandle) {
+  if (from_handle(deviceHandle) == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  Event* event = from_handle(eventHandle);
+  if (event == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  event->signaled = false;
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdSetEvent(VkCommandBuffer commandBuffer,
+                                       VkEvent eventHandle,
+                                       VkPipelineStageFlags stageMask) {
+  CommandBuffer* cmd = from_handle(commandBuffer);
+  if (!recording(cmd, "vkCmdSetEvent"))
+    return;
+  Event* event = from_handle(eventHandle);
+  if (event == nullptr || stageMask == 0) {
+    KNIZ_ERR("vkCmdSetEvent needs an event and a stage");
+    return;
+  }
+  // The stage of an event command matters only where pipelines disagree about
+  // completion times; replay is synchronous, so every stage before a command
+  // has finished by the time the command after it runs.
+  (void)stageMask;
+
+  RecordedCommand command;
+  command.kind = RecordedCommand::Kind::SetEvent;
+  command.event = event;
+  cmd->commands.push_back(std::move(command));
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdResetEvent(VkCommandBuffer commandBuffer,
+                                         VkEvent eventHandle,
+                                         VkPipelineStageFlags stageMask) {
+  CommandBuffer* cmd = from_handle(commandBuffer);
+  if (!recording(cmd, "vkCmdResetEvent"))
+    return;
+  Event* event = from_handle(eventHandle);
+  if (event == nullptr || stageMask == 0) {
+    KNIZ_ERR("vkCmdResetEvent needs an event and a stage");
+    return;
+  }
+  (void)stageMask;
+
+  RecordedCommand command;
+  command.kind = RecordedCommand::Kind::ResetEvent;
+  command.event = event;
+  cmd->commands.push_back(std::move(command));
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdWaitEvents(
+    VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent* pEvents,
+    VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
+    VkPipelineStageFlags dependencyFlags, uint32_t memoryBarrierCount,
+    const VkMemoryBarrier* pMemoryBarriers, uint32_t bufferMemoryBarrierCount,
+    const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+    uint32_t imageMemoryBarrierCount,
+    const VkImageMemoryBarrier* pImageMemoryBarriers) {
+  CommandBuffer* cmd = from_handle(commandBuffer);
+  if (!recording(cmd, "vkCmdWaitEvents"))
+    return;
+
+  std::vector<Event*> events;
+  events.reserve(eventCount);
+  for (uint32_t i = 0; i < eventCount; ++i) {
+    Event* event = from_handle(pEvents != nullptr ? pEvents[i] : VK_NULL_HANDLE);
+    if (event == nullptr) {
+      KNIZ_ERR("vkCmdWaitEvents event %u is not a Kniz event", i);
+      return;
+    }
+    events.push_back(event);
+  }
+  if (srcStageMask == 0 || dstStageMask == 0) {
+    KNIZ_ERR("vkCmdWaitEvents needs both a source and a destination stage");
+    return;
+  }
+  // The barrier masks are recording-checked and replayed as nothing, for the
+  // same reason semaphores and pipeline barriers lose their masks: a
+  // synchronous replay orders everything before before everything after.
+  (void)dstStageMask;
+  (void)srcStageMask;
+  (void)dependencyFlags;
+  (void)memoryBarrierCount;
+  (void)pMemoryBarriers;
+  (void)bufferMemoryBarrierCount;
+  (void)pBufferMemoryBarriers;
+  (void)imageMemoryBarrierCount;
+  (void)pImageMemoryBarriers;
+
+  RecordedCommand command;
+  command.kind = RecordedCommand::Kind::WaitEvents;
+  command.events = std::move(events);
+  cmd->commands.push_back(std::move(command));
+}
+
+// ---------------------------------------------------------------------------
+// Query pools (M4)
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateQueryPool(
+    VkDevice deviceHandle, const VkQueryPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool) {
+  (void)pAllocator;
+  if (pQueryPool == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  *pQueryPool = VK_NULL_HANDLE;
+
+  Device* device = from_handle(deviceHandle);
+  if (device == nullptr || !device_can_run_gl(device))
+    return VK_ERROR_INITIALIZATION_FAILED;
+  if (pCreateInfo == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+
+  const gl::ContextInfo& gl_info = gl::info();
+  gl::Enum target = 0;
+  switch (pCreateInfo->queryType) {
+    case VK_QUERY_TYPE_OCCLUSION:
+      // GL_SAMPLES_PASSED brackets draws the way a precise Vulkan occlusion
+      // query brackets them, and counts the samples a fragment shader's
+      // depth test lets through -- which is the definition of the feature.
+      if (!gl_info.occlusion_query_capable) {
+        KNIZ_ERR("occlusion queries are not available on this OpenGL context");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+      target = static_cast<gl::Enum>(gl::kSamplesPassed);
+      break;
+    case VK_QUERY_TYPE_TIMESTAMP:
+      if (!gl_info.timestamp_query_capable) {
+        KNIZ_ERR("timestamp queries are not available on this OpenGL "
+                 "context");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+      target = static_cast<gl::Enum>(gl::kTimestamp);
+      break;
+    default:
+      // Pipeline statistics are the interesting gap, and refusing them is the
+      // honest answer: GL's ARB_pipeline_statistics_query counts shader
+      // invocations and primitives, and GL's fragment-shader-invocation count
+      // is per-draw rather than per-fragment...  Whatever GL could substitute,
+      // a number the application trusted would not be the one Vulkan names.
+      KNIZ_ERR("query type %d is not implemented", pCreateInfo->queryType);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+
+  if (pCreateInfo->queryCount == 0) {
+    KNIZ_ERR("a query pool of zero queries is not a thing Vulkan permits");
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  // No 1.0 limit bounds pool size, so the cap here is Kniz's, recorded rather
+  // than invented silently: one pool with more slots than the driver wants to
+  // live with is refused with the number in the message.
+  constexpr uint32_t kMaxQueryPoolEntries = 65536;
+  if (pCreateInfo->queryCount > kMaxQueryPoolEntries) {
+    KNIZ_ERR("a query pool of %u queries exceeds the %u this driver accepts",
+             static_cast<unsigned>(pCreateInfo->queryCount),
+             static_cast<unsigned>(kMaxQueryPoolEntries));
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  if (pCreateInfo->pipelineStatistics != 0) {
+    KNIZ_ERR("pipeline statistics bits 0x%x on a non-statistics pool",
+             static_cast<unsigned>(pCreateInfo->pipelineStatistics));
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+
+  QueryPool* pool = new (std::nothrow) QueryPool();
+  if (pool == nullptr)
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+  pool->device = device;
+  pool->target = target;
+  pool->query_count = pCreateInfo->queryCount;
+  pool->entries.assign(pool->query_count, 0);
+  pool->armed.assign(pool->query_count, false);
+
+  // The GL names are born here, on the context that is current, the same way
+  // a buffer's or a texture's are.  That makes a pool share the Wayland
+  // migration exposure every other GL-named resource has rather than
+  // inventing a different lifecycle for one resource class.
+  gl::f.GenQueries(static_cast<gl::Size>(pool->query_count),
+                   pool->entries.data());
+  if (std::any_of(pool->entries.begin(), pool->entries.end(),
+                  [](gl::Uint name) { return name == 0; })) {
+    KNIZ_ERR("glGenQueries gave a zero name for some pool slots");
+    gl::f.DeleteQueries(static_cast<gl::Size>(pool->query_count),
+                        pool->entries.data());
+    delete pool;
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  }
+
+  *pQueryPool = to_handle(pool);
+  KNIZ_TRACE("query pool %p: %u slot (s), GL target 0x%x",
+             static_cast<void*>(*pQueryPool),
+             static_cast<unsigned>(pool->query_count), pool->target);
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL DestroyQueryPool(
+    VkDevice deviceHandle, VkQueryPool queryPoolHandle,
+    const VkAllocationCallbacks* pAllocator) {
+  (void)pAllocator;
+  if (from_handle(deviceHandle) == nullptr)
+    return;
+  QueryPool* pool = from_handle(queryPoolHandle);
+  if (pool == nullptr)
+    return;
+  if (std::any_of(pool->entries.begin(), pool->entries.end(),
+                  [](gl::Uint name) { return name != 0; }))
+    gl::f.DeleteQueries(static_cast<gl::Size>(pool->query_count),
+                        pool->entries.data());
+  delete pool;
+}
+
+// The recording-time shadow of a pool's armed state, seeded the first time a
+// command in the recording touches the pool.
+size_t query_shadow_slot(CommandBuffer* cmd, QueryPool* pool) {
+  for (size_t i = 0; i < cmd->query_shadow.size(); ++i) {
+    if (cmd->query_shadow[i].pool == pool)
+      return i;
+  }
+  cmd->query_shadow.push_back({pool, pool->armed});
+  return cmd->query_shadow.size() - 1;
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBeginQuery(VkCommandBuffer commandBuffer,
+                                         VkQueryPool queryPoolHandle,
+                                         uint32_t queryIndex) {
+  CommandBuffer* cmd = from_handle(commandBuffer);
+  if (!recording(cmd, "vkCmdBeginQuery"))
+    return;
+  QueryPool* pool = from_handle(queryPoolHandle);
+  if (pool == nullptr) {
+    KNIZ_ERR("vkCmdBeginQuery was not given a Kniz query pool");
+    return;
+  }
+  // Vulkan forbids beginning on the timestamp's own type -- timestamps start
+  // where vkCmdWriteTimestamp stands, not where a draw does -- and GL's
+  // beginning of the same shape (glBeginQuery with the timer target being
+  // called in a stream) is exactly the constraint the pool was created for.
+  if (pool->target == static_cast<gl::Enum>(gl::kTimestamp)) {
+    KNIZ_ERR("vkCmdBeginQuery is not legal on a timestamp pool; a timestamp "
+             "begins with vkCmdWriteTimestamp");
+    return;
+  }
+  if (queryIndex >= pool->query_count) {
+    KNIZ_ERR("vkCmdBeginQuery query index %u is outside the pool's %u slot(s)",
+             static_cast<unsigned>(queryIndex),
+             static_cast<unsigned>(pool->query_count));
+    return;
+  }
+  // Vulkan's "the slot must be in the reset state" -- the shadow tracks where
+  // in the recording's stream the slot actually is, not where the pool was
+  // last submitted, because recording and submitting may be different calls
+  // on different threads.
+  size_t shadow = query_shadow_slot(cmd, pool);
+  if (cmd->query_shadow[shadow].armed[queryIndex]) {
+    KNIZ_ERR("vkCmdBeginQuery slot %u has results pending; reset the pool "
+             "before reusing a slot",
+             static_cast<unsigned>(queryIndex));
+    return;
+  }
+  if (cmd->active_query_pool != nullptr) {
+    // Vulkan's rule is one query active per pool, and GL's is one active per
+    // target, which for the lowered types is the same constraint plus a little
+    // stridency -- GL would answer the nested glBeginQuery with
+    // GL_INVALID_OPERATION and leave the error queue poisoned.
+    KNIZ_ERR("vkCmdBeginQuery: a query is already active in this recording "
+             "slot %u; end it or reset the pool before beginning another",
+             static_cast<unsigned>(cmd->active_query_index));
+    return;
+  }
+
+  RecordedCommand command;
+  command.kind = RecordedCommand::Kind::BeginQuery;
+  command.pool = pool;
+  command.query_index = queryIndex;
+  cmd->commands.push_back(std::move(command));
+  cmd->active_query_pool = pool;
+  cmd->active_query_index = queryIndex;
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdEndQuery(VkCommandBuffer commandBuffer,
+                                       VkQueryPool queryPoolHandle,
+                                       uint32_t queryIndex) {
+  CommandBuffer* cmd = from_handle(commandBuffer);
+  if (!recording(cmd, "vkCmdEndQuery"))
+    return;
+  QueryPool* pool = from_handle(queryPoolHandle);
+  if (pool == nullptr) {
+    KNIZ_ERR("vkCmdEndQuery was not given a Kniz query pool");
+    return;
+  }
+  if (cmd->active_query_pool != pool || cmd->active_query_index != queryIndex) {
+    if (cmd->active_query_pool != nullptr)
+      KNIZ_ERR("vkCmdEndQuery: the active query in this recording (slot %u) "
+               "is not the one being ended (slot %u of another pool)",
+               static_cast<unsigned>(cmd->active_query_index),
+               static_cast<unsigned>(queryIndex));
+    else
+      KNIZ_ERR("vkCmdEndQuery slot %u was never begun in this recording",
+               static_cast<unsigned>(queryIndex));
+    return;
+  }
+
+  RecordedCommand command;
+  command.kind = RecordedCommand::Kind::EndQuery;
+  command.pool = pool;
+  command.query_index = queryIndex;
+  cmd->commands.push_back(std::move(command));
+  size_t shadow = query_shadow_slot(cmd, pool);
+  cmd->query_shadow[shadow].armed[queryIndex] = true;
+  cmd->active_query_pool = nullptr;
+  cmd->active_query_index = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdResetQueryPool(VkCommandBuffer commandBuffer,
+                                             VkQueryPool queryPoolHandle,
+                                             uint32_t firstQuery,
+                                             uint32_t queryCount) {
+  CommandBuffer* cmd = from_handle(commandBuffer);
+  if (!recording(cmd, "vkCmdResetQueryPool"))
+    return;
+  QueryPool* pool = from_handle(queryPoolHandle);
+  if (pool == nullptr) {
+    KNIZ_ERR("vkCmdResetQueryPool was not given a Kniz query pool");
+    return;
+  }
+  if (cmd->active_framebuffer != nullptr) {
+    KNIZ_ERR("vkCmdResetQueryPool is not legal inside a render pass instance");
+    return;
+  }
+  if (firstQuery > pool->query_count ||
+      queryCount > pool->query_count - firstQuery) {
+    KNIZ_ERR("vkCmdResetQueryPool slot range [%u, %u) is outside the pool's "
+             "%u slot(s)",
+             static_cast<unsigned>(firstQuery),
+             static_cast<unsigned>(firstQuery + queryCount),
+             static_cast<unsigned>(pool->query_count));
+    return;
+  }
+  // Resetting a slot a begin in the same recording is still inside would take
+  // the query out from under the draw it brackets.
+  if (cmd->active_query_pool == pool && cmd->active_query_index >= firstQuery &&
+      cmd->active_query_index < firstQuery + queryCount) {
+    KNIZ_ERR("vkCmdResetQueryPool covers slot %u of the pool whose query is "
+             "active in this recording",
+             static_cast<unsigned>(cmd->active_query_index));
+    return;
+  }
+
+  RecordedCommand command;
+  command.kind = RecordedCommand::Kind::ResetQueryPool;
+  command.pool = pool;
+  command.query_index = firstQuery;
+  command.query_count = queryCount;
+  cmd->commands.push_back(std::move(command));
+  size_t shadow = query_shadow_slot(cmd, pool);
+  for (uint32_t i = 0; i < queryCount; ++i)
+    cmd->query_shadow[shadow].armed[firstQuery + i] = false;
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdWriteTimestamp(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage,
+    VkQueryPool queryPoolHandle, uint32_t queryIndex) {
+  CommandBuffer* cmd = from_handle(commandBuffer);
+  if (!recording(cmd, "vkCmdWriteTimestamp"))
+    return;
+  QueryPool* pool = from_handle(queryPoolHandle);
+  if (pool == nullptr) {
+    KNIZ_ERR("vkCmdWriteTimestamp was not given a Kniz query pool");
+    return;
+  }
+  if (pool->target != static_cast<gl::Enum>(gl::kTimestamp)) {
+    KNIZ_ERR("vkCmdWriteTimestamp on a pool of non-timestamp queries");
+    return;
+  }
+  if (queryIndex >= pool->query_count) {
+    KNIZ_ERR("vkCmdWriteTimestamp slot %u is outside the pool's %u slot(s)",
+             static_cast<unsigned>(queryIndex),
+             static_cast<unsigned>(pool->query_count));
+    return;
+  }
+  // Every stage is accepted, because a synchronous replay orders all stages
+  // before and after the timestamp exactly as the queue would mark them.
+  (void)pipelineStage;
+
+  size_t shadow = query_shadow_slot(cmd, pool);
+  if (cmd->query_shadow[shadow].armed[queryIndex]) {
+    KNIZ_ERR("vkCmdWriteTimestamp slot %u has results pending; reset the "
+             "pool before reusing a slot",
+             static_cast<unsigned>(queryIndex));
+    return;
+  }
+  if (cmd->active_query_pool == pool && cmd->active_query_index == queryIndex) {
+    KNIZ_ERR("vkCmdWriteTimestamp slot %u is in the middle of an active query "
+             "in this recording",
+             static_cast<unsigned>(queryIndex));
+    return;
+  }
+
+  RecordedCommand command;
+  command.kind = RecordedCommand::Kind::WriteTimestamp;
+  command.pool = pool;
+  command.query_index = queryIndex;
+  cmd->commands.push_back(std::move(command));
+  cmd->query_shadow[shadow].armed[queryIndex] = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdCopyQueryPoolResults(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPoolHandle,
+    uint32_t firstQuery, uint32_t queryCount, VkBuffer dstBuffer,
+    VkDeviceSize dstOffset, VkDeviceSize stride, VkQueryResultFlags flags) {
+  CommandBuffer* cmd = from_handle(commandBuffer);
+  if (!recording(cmd, "vkCmdCopyQueryPoolResults"))
+    return;
+  QueryPool* pool = from_handle(queryPoolHandle);
+  Buffer* dst = from_handle(dstBuffer);
+  if (pool == nullptr || dst == nullptr) {
+    KNIZ_ERR("vkCmdCopyQueryPoolResults was not given Kniz handles");
+    return;
+  }
+  if ((dst->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0) {
+    KNIZ_ERR("vkCmdCopyQueryPoolResults needs VK_BUFFER_USAGE_TRANSFER_DST_BIT "
+             "on the buffer");
+    return;
+  }
+  if (firstQuery > pool->query_count ||
+      queryCount > pool->query_count - firstQuery) {
+    KNIZ_ERR("vkCmdCopyQueryPoolResults slot range [%u, %u) is outside the "
+             "pool's %u slot(s)",
+             static_cast<unsigned>(firstQuery),
+             static_cast<unsigned>(firstQuery + queryCount),
+             static_cast<unsigned>(pool->query_count));
+    return;
+  }
+
+  const uint64_t word_size = (flags & VK_QUERY_RESULT_64_BIT) != 0 ? 8 : 4;
+  const uint64_t slot_size =
+      word_size * ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0 ? 2 : 1);
+  const uint64_t effective_stride = stride != 0 ? stride : slot_size;
+  if (effective_stride < slot_size) {
+    KNIZ_ERR("vkCmdCopyQueryPoolResults stride %llu is smaller than the %llu "
+             "bytes one slot needs",
+             static_cast<unsigned long long>(effective_stride),
+             static_cast<unsigned long long>(slot_size));
+    return;
+  }
+
+  RecordedCommand command;
+  command.kind = RecordedCommand::Kind::CopyQueryPoolResults;
+  command.pool = pool;
+  command.dst = dst;
+  command.offset = dstOffset; // careful: dstOffset may exceed u32
+  command.stride = stride;
+  command.query_index = firstQuery;
+  command.query_count = queryCount;
+  command.result_flags = flags;
+  cmd->commands.push_back(std::move(command));
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL GetQueryPoolResults(
+    VkDevice deviceHandle, VkQueryPool queryPoolHandle, uint32_t firstQuery,
+    uint32_t queryCount, size_t dataSize, void* pData, VkDeviceSize stride,
+    VkQueryResultFlags flags) {
+  if (from_handle(deviceHandle) == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  QueryPool* pool = from_handle(queryPoolHandle);
+  if (pool == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  if (firstQuery > pool->query_count ||
+      queryCount > pool->query_count - firstQuery) {
+    KNIZ_ERR("vkGetQueryPoolResults slot range [%u, %u) is outside the pool's "
+             "%u slot(s)",
+             static_cast<unsigned>(firstQuery),
+             static_cast<unsigned>(firstQuery + queryCount),
+             static_cast<unsigned>(pool->query_count));
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  if (queryCount == 0)
+    return VK_SUCCESS;
+  if (pData == nullptr)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  if ((flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0) {
+    KNIZ_ERR("vkGetQueryPoolResults: partial results (VK_QUERY_RESULT_PARTIAL_"
+             "BIT) are not implemented");
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+
+  const bool use_64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+  const bool with_availability =
+      (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+  const bool wait = (flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
+  const uint64_t word_size = use_64 ? 8 : 4;
+  const uint64_t slot_size = word_size * (with_availability ? 2 : 1);
+  const uint64_t effective_stride = stride != 0 ? static_cast<uint64_t>(stride)
+                                               : slot_size;
+  if (stride == 0 && queryCount > 1) {
+    KNIZ_ERR("vkGetQueryPoolResults asks for %u slot(s) with a zero stride",
+             static_cast<unsigned>(queryCount));
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  if (effective_stride < slot_size) {
+    KNIZ_ERR("vkGetQueryPoolResults stride %llu is smaller than the %llu "
+             "bytes one slot needs",
+             static_cast<unsigned long long>(effective_stride),
+             static_cast<unsigned long long>(slot_size));
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+
+  // Availability depends on what a real queue would still be running.  Every
+  // submission ends with glFinish (vkQueueSubmit), so a pool touched there is
+  // drained by the time this host call runs -- and the availability probe of
+  // read_query_slot is what says so, rather than being trusted.  A WAIT flag
+  // on an un-drained slot cannot block (the slot that would unblock it is the
+  // application's own next submission), so this returns, warns and leaves
+  // waiting to a later call: vkWaitForFences's warning is the same choice.
+  bool not_ready = false;
+  for (uint32_t i = 0; i < queryCount; ++i) {
+    if (!pool->armed[firstQuery + i]) {
+      not_ready = true;
+      break;
+    }
+  }
+  if (not_ready) {
+    if (wait) {
+      KNIZ_WARN("vkGetQueryPoolResults on an unprepared slot with a WAIT bit: "
+                "a real queue blocks here until its work completes, and "
+                "Kniz's submission has already drained (or would do so in a "
+                "submission the application has not started); returning "
+                "VK_NOT_READY");
+    }
+    return VK_NOT_READY;
+  }
+
+  for (uint32_t i = 0; i < queryCount; ++i) {
+    const uint32_t slot = firstQuery + i;
+    const uint64_t offset = static_cast<uint64_t>(i) * effective_stride;
+    // Vulkan writes a slot only where its whole result fits; anything past
+    // dataSize is unwritten rather than truncated, so the boundary is also a
+    // stop.
+    if (offset + slot_size > dataSize)
+      break;
+    QueryWords words;
+    read_query_slot(pool, slot, wait, use_64, &words);
+    pack_query_slot(words, use_64, with_availability,
+                    static_cast<uint8_t*>(pData) + offset);
+  }
+  return VK_SUCCESS;
 }
 
 }  // namespace kniz

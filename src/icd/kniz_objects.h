@@ -48,6 +48,8 @@ inline constexpr uint64_t kCommandPoolMagic = 0x4B4E495A43504F4Full;     // KNIZ
 inline constexpr uint64_t kCommandBufferMagic = 0x4B4E495A434D4442ull;   // KNIZCMDB
 inline constexpr uint64_t kFenceMagic = 0x4B4E495A46454E43ull;           // KNIZFENC
 inline constexpr uint64_t kSemaphoreMagic = 0x4B4E495A53454D41ull;       // KNIZSEMA
+inline constexpr uint64_t kEventMagic = 0x4B4E495A4556454Eull;           // KNIZEVEN
+inline constexpr uint64_t kQueryPoolMagic = 0x4B4E495A51504F4Full;       // KNIZQPOO
 inline constexpr uint64_t kImageMagic = 0x4B4E495A494D4147ull;           // KNIZIMAG
 inline constexpr uint64_t kImageViewMagic = 0x4B4E495A49565757ull;       // KNIZIVWW
 inline constexpr uint64_t kSamplerMagic = 0x4B4E495A534D504Cull;         // KNIZSMPL
@@ -84,6 +86,8 @@ struct Pipeline;
 struct CommandPool;
 struct CommandBuffer;
 struct Fence;
+struct Event;
+struct QueryPool;
 struct PipelineCache;
 struct Image;
 struct ImageView;
@@ -582,6 +586,20 @@ struct RecordedCommand {
     // into the draw is what makes the ordering fall out: a draw sees the values
     // written before it, exactly as Vulkan says.
     PushConstants,
+
+    // M4.  Synchronisation and queries.  Events record like push constants --
+    // their state change takes effect at the point in the stream where the
+    // command sits, not at record time.  Queries bracket draws; a reset re-arms
+    // its pool's slots at the point in the stream where it sits; a copy writes
+    // query results into a GL buffer at the point in the stream where it sits.
+    SetEvent,
+    ResetEvent,
+    WaitEvents,
+    BeginQuery,
+    EndQuery,
+    WriteTimestamp,
+    ResetQueryPool,
+    CopyQueryPoolResults,
   };
 
   Kind kind = Kind::Dispatch;
@@ -650,6 +668,26 @@ struct RecordedCommand {
   uint32_t push_offset = 0;
   // `bytes` holds the payload; the rest of the block keeps whatever the
   // application last wrote, exactly as Vulkan specifies.
+
+  // ---- M4: events and queries ---------------------------------------------
+  //
+  // `event` serves SetEvent and ResetEvent; `events` serves WaitEvents, whose
+  // command takes an array (and is replayed as at most a warning, because
+  // replay is synchronous and an unset event at that point says the
+  // application is waiting on itself in a way a real queue would deadlock on).
+  Event* event = nullptr;
+  std::vector<Event*> events;
+
+  // Queries.  `pool` names the pool and `query_count` how many slots a command
+  // touches, starting at `query_index`.  WriteTimestamp uses `query_index`
+  // alone.  CopyQueryPoolResults reads `result_flags` (64-bit, availability,
+  // wait) and writes into `dst` at `offset` advancing by `stride` per slot;
+  // those two fields are the same ones the buffer commands already use.
+  QueryPool* pool = nullptr;
+  uint32_t query_index = 0;
+  uint32_t query_count = 0;
+  VkQueryResultFlags result_flags = 0;
+  uint64_t stride = 0;
 };
 
 struct CommandPool {
@@ -711,6 +749,25 @@ struct CommandBuffer {
   // intersected with.
   Framebuffer* active_framebuffer = nullptr;
   VkRect2D active_render_area{};
+
+  // Query bookkeeping, for the record-time checks M4's command entries do.  The
+  // shadow is a per-pool copy of `armed` seeded when a command first touches the
+  // pool and kept current by the reset/begin/end entries that follow, so
+  // "the slot must be in the reset state" is checkable before anything has
+  // replayed -- which matters, because recording and submitting may not even
+  // happen on the same thread.
+  //
+  // `active_query_pool` is the one pool whose slot is begun but not ended in
+  // this recording, or null: Vulkan allows one active query per pool, and GL
+  // allows one active query per target, which for these lowered types is the
+  // same constraint and the cheaper one to track.
+  struct QueryShadow {
+    QueryPool* pool = nullptr;
+    std::vector<bool> armed;
+  };
+  std::vector<QueryShadow> query_shadow;
+  QueryPool* active_query_pool = nullptr;
+  uint32_t active_query_index = 0;
 };
 
 struct Fence {
@@ -737,6 +794,53 @@ struct Fence {
 struct Semaphore {
   uint64_t magic = kSemaphoreMagic;
   Device* device = nullptr;
+};
+
+// An event, the third and last of Vulkan's 1.0 synchronisation objects.
+//
+// Unlike a semaphore, an event has state the application can inspect and change
+// from the host, so it is a real boolean rather than a handle without state.
+// The command half (vkCmdSetEvent / vkCmdResetEvent / vkCmdWaitEvents) is
+// recorded and replayed in order like every other command, which is what puts
+// a draw recorded after a vkCmdResetEvent on the reset side of the reset, and
+// host calls (vkSetEvent / vkResetEvent) take effect immediately as Vulkan
+// specifies.
+//
+// What is lost: a vkCmdWaitEvents whose event is unset at replay time would
+// block a real queue until the host sets it.  Replay is synchronous, so the
+// work has already happened by then; waiting would deadlock the application
+// against itself, and the wait is recorded with the warning in
+// kniz_command.cpp instead.
+struct Event {
+  uint64_t magic = kEventMagic;
+  Device* device = nullptr;
+
+  // The only state an event carries.  `signaled` is mutated by the host entry
+  // points and by replays; commands read it at recording time only to validate,
+  // never to decide later what it would become.
+  bool signaled = false;
+};
+
+// Query pools store GL query objects, one per slot.  The slot-indexed
+// `entries` are born at pool creation on whatever context is current, so
+// pools share buffers' and textures' exposure to the Wayland context
+// migration rather than inventing a different lifecycle for one resource
+// class.  `armed` records whether a slot has live GL data: a slot that has
+// never run, or one reset by vkCmdResetQueryPool (GL has no early reset, so a
+// reset re-arms by retiring the old names and generating fresh ones), is not
+// armed, and results from it are VK_NOT_READY rather than whatever the GL
+// implementation returns for an unborn object.
+struct QueryPool {
+  uint64_t magic = kQueryPoolMagic;
+  Device* device = nullptr;
+
+  // The GL query target, resolved once at creation: GL_SAMPLES_PASSED for an
+  // occlusion pool, GL_TIMESTAMP for a timestamp one.  Storing it makes the
+  // replays read a single field rather than re-mapping VkQueryType each time.
+  gl::Enum target = 0;
+  uint32_t query_count = 0;
+  std::vector<gl::Uint> entries;  // indexed by query index
+  std::vector<bool> armed;        // indexed by query index
 };
 
 // Kniz does not cache anything across pipelines: it compiles GLSL on every
@@ -1032,6 +1136,14 @@ inline Fence* from_handle(VkFence handle) {
   return detail::to_object<Fence>(kFenceMagic, handle);
 }
 
+inline Event* from_handle(VkEvent handle) {
+  return detail::to_object<Event>(kEventMagic, handle);
+}
+
+inline QueryPool* from_handle(VkQueryPool handle) {
+  return detail::to_object<QueryPool>(kQueryPoolMagic, handle);
+}
+
 inline Semaphore* from_handle(VkSemaphore handle) {
   return detail::to_object<Semaphore>(kSemaphoreMagic, handle);
 }
@@ -1155,6 +1267,14 @@ inline VkCommandBuffer to_handle(CommandBuffer* object) {
 
 inline VkFence to_handle(Fence* object) {
   return reinterpret_cast<VkFence>(object);
+}
+
+inline VkEvent to_handle(Event* object) {
+  return reinterpret_cast<VkEvent>(object);
+}
+
+inline VkQueryPool to_handle(QueryPool* object) {
+  return reinterpret_cast<VkQueryPool>(object);
 }
 
 inline VkSemaphore to_handle(Semaphore* object) {

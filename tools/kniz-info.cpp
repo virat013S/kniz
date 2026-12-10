@@ -443,7 +443,15 @@ int main(int argc, char** argv) {
              "M3 refused on purpose");
   capability("MAILBOX and IMMEDIATE present modes", false,
              "presentation is synchronous, see DESIGN.md");
-  capability("fences, queries, timestamps", false, "M4");
+  capability("fences", true, "M4 (completion flags; a wait times out honestly)");
+  capability("events", true, "M4 (host state; vkCmdWaitEvents is synchronous)");
+  capability("occlusion queries", true, "M4 (GL_SAMPLES_PASSED counts)");
+  capability("timestamps", true,
+             "M4 (GL_TIMESTAMP counters, timestampValidBits 30)");
+  capability("pipeline statistics queries", false,
+             "M4 refused on purpose, see DESIGN.md");
+  capability("host query reset (VK_EXT_host_query_reset)", false,
+             "needs VkPhysicalDeviceFeatures2, not yet reported");
 
   std::printf(
       "\n  Images exist and their contents move correctly -- a buffer to image and\n"
@@ -464,14 +472,19 @@ int main(int argc, char** argv) {
       "  be shown is read back and compared against the image, so the present path\n"
       "  is checked rather than looked at.  A D16 depth attachment can be cleared,\n"
       "  tested with the pipeline's compare operation, written and loaded across a\n"
-      "  pass; vkcube draws and spins through the whole stack.\n"
+      "  pass; vkcube draws and spins through the whole stack.  Fences, events,\n"
+      "  timestamps and occlusion queries carry real answers: a fence times out\n"
+      "  rather than spinning, an event keeps the host-side state the application\n"
+      "  set, a timestamp is a GL counter emitted at its place in the submission,\n"
+      "  and an occlusion query is a GL_SAMPLES_PASSED bracket whose count is\n"
+      "  checked against exact sample counts.\n"
       "\n  Not implemented yet, and refused with a specific error rather than\n"
       "  approximated: the stencil test, the depth bounds test, depth clamping and\n"
       "  depth bias, blending, multisampling, instancing, geometry and tessellation\n"
       "  stages, more than one subpass, input attachments, dynamic uniform buffers,\n"
       "  comparison samplers, anisotropic filtering, mip levels above 0, timeline\n"
-      "  semaphores, and every swapchain format but\n"
-      "  R8G8B8A8_UNORM.\n"
+      "  semaphores, pipeline statistics queries, host query reset, and every\n"
+      "  swapchain format but R8G8B8A8_UNORM.\n"
       "  Programs that create a device, ask questions about it, run a compute shader\n"
       "  over buffers, move image contents, draw depth-tested geometry textured from\n"
       "  uniform and sampler data, or draw into a window will work.\n"

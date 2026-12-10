@@ -358,6 +358,25 @@ constexpr ProcSlot kRenderProcs[] = {
     {&f.ReadPixels, sizeof(f.ReadPixels), "glReadPixels"},
 };
 
+// Query objects: Vulkan's timestamps and occlusion counts.  Everything comes
+// as one set in 3.3 (ARB_timer_query brought the counter read and the 64-bit
+// reads); the 32-bit availability reads are deeper core (1.5), but the set is
+// loaded as a whole because a query type is advertised only when its entire
+// lowering exists.
+constexpr ProcSlot kQueryProcs[] = {
+    {&f.GenQueries, sizeof(f.GenQueries), "glGenQueries"},
+    {&f.DeleteQueries, sizeof(f.DeleteQueries), "glDeleteQueries"},
+    {&f.BeginQuery, sizeof(f.BeginQuery), "glBeginQuery"},
+    {&f.EndQuery, sizeof(f.EndQuery), "glEndQuery"},
+    {&f.QueryCounter, sizeof(f.QueryCounter), "glQueryCounter"},
+    {&f.GetQueryObjectiv, sizeof(f.GetQueryObjectiv), "glGetQueryObjectiv"},
+    {&f.GetQueryObjectuiv, sizeof(f.GetQueryObjectuiv), "glGetQueryObjectuiv"},
+    {&f.GetQueryObjecti64v, sizeof(f.GetQueryObjecti64v),
+     "glGetQueryObjecti64v"},
+    {&f.GetQueryObjectui64v, sizeof(f.GetQueryObjectui64v),
+     "glGetQueryObjectui64v"},
+};
+
 template <size_t N>
 bool load_all(const ProcSlot (&procs)[N]) {
   bool all = true;
@@ -1024,6 +1043,49 @@ bool finish_setup(WindowPlatform platform) {
     g_info.max_texture_units = units;
   }
 
+  // Query objects.  GL_SAMPLES_PASSED brackets draws the way a precise Vulkan
+  // occlusion query brackets them, and timer queries word the timestamps; both
+  // are loaded and then flagged per capability, because a stack that resolves
+  // roughly all of core GL but rejects ARB_timer_query is a supported
+  // configuration that simply does not advertise timestamps.
+  const bool versions_ok =
+      g_info.major > 3 || (g_info.major == 3 && g_info.minor >= 3);
+  const bool queries_ok = load_all(kQueryProcs);
+  g_info.occlusion_query_capable = versions_ok && queries_ok;
+  g_info.timestamp_query_capable = versions_ok && queries_ok;
+
+  // The timestamp probe is behavioral, not width-based: emit a counter, drain
+  // the pipeline with glFinish (same as every submission's tail) and read the
+  // result back.  GL's own GL_QUERY_COUNTER_BITS pname is answered with
+  // GL_INVALID_ENUM by both the iris and llvmpipe stacks Kniz was built on --
+  // through every object variant, signed and unsigned, on both targets, with
+  // and without a drain between the calls -- so the width cannot be learned,
+  // and what is reported instead is the bound GL's own timer-query
+  // specification puts on any conformant implementation: at least thirty
+  // counter bits.  That is honest (the value fits, and the spec guarantees
+  // it) but coarse: it is recorded in DESIGN.md, and a read-back of exactly
+  // zero keeps timestamps unadvertised, since the entry points evidently
+  // produced nothing.
+  if (g_info.timestamp_query_capable) {
+    gl::Uint probe = 0;
+    f.GenQueries(1, &probe);
+    f.QueryCounter(probe, static_cast<Enum>(kTimestamp));
+    f.Finish();
+    gl::Uint64 value = 0;
+    f.GetQueryObjectui64v(probe, static_cast<Enum>(kQueryResult), &value);
+    f.DeleteQueries(1, &probe);
+    // The probe touched the error queue, and a later command must not be
+    // blamed for what it left behind.
+    report_errors("the timestamp counter probe");
+    if (value == 0) {
+      KNIZ_WARN("GL timestamp probe read 0 for a finished counter; "
+                "timestamps stay unavailable");
+      g_info.timestamp_query_capable = false;
+    } else {
+      g_info.timestamp_bits = kMinTimestampCounterBits;
+    }
+  }
+
   if (!bytes_ok) {
     KNIZ_ERR("this OpenGL context is missing buffer or program entry points; "
              "Kniz cannot work with it");
@@ -1107,6 +1169,11 @@ bool finish_setup(WindowPlatform platform) {
     KNIZ_INFO("samplers are unavailable: sampler objects need OpenGL 3.3 and "
               "this is a %d.%d context",
               g_info.major, g_info.minor);
+  if (g_info.occlusion_query_capable)
+    KNIZ_INFO("occlusion queries available: GL_SAMPLES_PASSED counts");
+  if (g_info.timestamp_query_capable)
+    KNIZ_INFO("timestamps available: GL_TIMESTAMP counters, %d bits",
+              g_info.timestamp_bits);
 
   // A window surface needs both a config that supports windows and a display
   // whose platform the surface handle belongs to.  Which platforms count is

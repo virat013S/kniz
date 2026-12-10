@@ -823,6 +823,147 @@ hash describe the GL feature set, which does not change when the window
 platform does, because both contexts come from the same Mesa driver and EGL
 library.
 
+### 3.16 Events, queries and timestamps
+
+A synchronisation object exists so the application can *ask a question* later,
+and M4 is the milestone where each question has to have an answer of its own
+kind rather than a plausible zero:
+
+- a fence answers "is the work done", and every submission in Kniz has already
+  drained by the time `vkQueueSubmit` returns;
+- an event answers "what state did the application put it in", which is the
+  application's own boolean and not the driver's to infer;
+- an occlusion query answers "how many samples passed the depth test", which
+  only GL can count;
+- a timestamp answers "what did the clock read at this point in the stream",
+  which only GL's counter can say.
+
+**Events own real state.** `VkEvent` is the one Vulkan sync object whose state
+the host reads and writes, so Kniz keeps it as a plain `bool` and lets
+`vkSetEvent`, `vkResetEvent` and `vkGetEventStatus` act on it immediately, as
+the specification says host calls do. `vkCreateEvent` accepts no flags: the
+signaled-on-create bit is Vulkan 1.1, and pretending to honour it on a 1.0
+device would make the physical device's `VkPhysicalDeviceFeatures` disagree
+with the implementation. `vkCmdSetEvent` and `vkCmdResetEvent` are recorded
+into the display list and replay in order, so an event's state at each point in
+a submission is the state the application asked for, not the state at recording
+time.
+
+`vkCmdWaitEvents` is the one command Kniz cannot replay faithfully. A real
+queue blocks at the wait until another submission sets the event; a
+synchronous replay executes the whole list before the wait is reached, so the
+work the application would have sequenced after the wait has already run. The
+choice is between a documented divergence and a self-deadlock — blocking for a
+set that the application's own *next* submission would perform can never be
+satisfied by the current one. The replay therefore checks each waited event:
+an event that is set lets the command pass, and an unset one warns with the
+reason and lets it pass too, because refusing would leave the command list half
+replayed. Recording still checks the arguments (a real event handle, a nonzero
+source and destination stage mask). The stage and memory-barrier masks are
+validated and dropped for the same reason semaphores and pipeline barriers drop
+theirs: ordering in a replay that has already happened is not something a mask
+can improve.
+
+**Queries are counters with a lifecycle, not cached numbers.** A query pool is
+a GL query name per slot, born eagerly at `vkCreateQueryPool` on the current
+context — the same ownership rule every other GL-named object follows. What
+makes the pool honest is the second piece of state: an `armed` flag per slot
+that says a result exists. An occlusion bracket replays as
+`glBeginQuery(GL_SAMPLES_PASSED)` / `glEndQuery`; a timestamp replays as
+`glQueryCounter(GL_TIMESTAMP)`, emitted in replay rather than at the
+`vkCmdWriteTimestamp` call, because recording must not sample the clock — the
+timestamp denotes a position in the submission. `vkCmdResetQueryPool` deletes
+the slot's GL name and re-arms nothing; the name is generated again by the next
+begin or timestamp. A read of a slot whose name was never written (fresh pool,
+or reset since) answers `VK_NOT_READY` without touching GL, because reading a
+GL query that was never begun is an error rather than an answer, and returning
+zero for it would be a fabricated result.
+
+`vkGetQueryPoolResults` and `vkCmdCopyQueryPoolResults` share one read-and-pack
+pair, so the bytes a copy lands in a buffer and the bytes a host read returns
+cannot disagree. Both widths are supported (32- and 64-bit), both availability
+forms are supported, and the writes are clipped at the `dataSize` boundary: a
+slot whose whole result does not fit is left unwritten rather than truncated,
+which is the only form of partial write the spec permits. `stride` defaults to
+the slot size when zero and is refused when it is too small or when a zero
+stride is combined with more than one query. `VK_QUERY_RESULT_PARTIAL_BIT` is
+refused with `VK_ERROR_FEATURE_NOT_PRESENT`, and `VK_QUERY_RESULT_WAIT_BIT` on
+an unprepared slot warns and returns `VK_NOT_READY`: a real queue would block
+until a submission writes the slot, and in Kniz the submission that could have
+written it has either already drained or has not been recorded, so blocking
+would be waiting on the application itself.
+
+The recording side is shadowed too. One query can be active per recording
+(`vkCmdBeginQuery` of a second query without an intervening end is refused, as
+is `vkCmdEndQuery` of a slot that was not begun), slot ranges are checked
+against the pool, `vkCmdBeginQuery` on a timestamp pool is refused because a
+timestamp has no bracket, and a slot with pending results is refused until a
+reset or a new write — all against a per-recording copy of `armed`, seeded from
+the live pool the first time the recording touches it. A refused command drops
+itself and the recording continues, which is the pattern every earlier milestone
+uses: the application that asked the wrong question learns which one, and the
+rest of the frame is not lost.
+
+**Timestamps are toe-dipping into capability, and the report is a floor.**
+`timestampPeriod` is 1.0 because `GL_TIMESTAMP` counts nanoseconds and Vulkan's
+period is nanoseconds per tick, so the unit conversion is the identity; the
+clock is not tied to graphics work, so `timestampComputeAndGraphics` is true.
+`timestampValidBits` cannot be asked of this GL: `GL_QUERY_COUNTER_BITS` is
+answered with `GL_INVALID_ENUM` by both the iris and llvmpipe stacks Kniz was
+built on — through every object variant, signed and unsigned, on both targets,
+with and without a drain between the calls. What GL does specify is a floor:
+ARB_timer_query/conformant timer counters keep at least thirty meaningful bits.
+Kniz therefore reports 30 — the value every conformant implementation
+guarantees — rather than an invented hardware width. That is conservative but
+honest, and it is recorded here as a deviation: a counter with more bits exists
+on this hardware, and the application is told about fewer than it has. To keep
+the capability from being a claim about a proc pointer, timestamp support is
+also probed behaviourally at context init: a counter is emitted, `glFinish`
+drains it, and a finished read of exactly zero means the stack supports the
+entry points but produced nothing, so timestamps stay unadvertised.
+
+The same reasoning refuses pipeline statistics at `vkCreateQueryPool`. GL has
+counters named statistics (ARB_pipeline_statistics_query), but they count
+different events than Vulkan's fields name — for one, Vulkan's
+fragment-shader-invocations is per-fragment while GL's is per-draw — so a number
+the application trusted would not be the number Vulkan promised. The refusal is
+at creation, before a slot can produce a lie.
+
+**Costs, recorded.** `VK_EXT_host_query_reset` is not supported: it needs
+`vkGetPhysicalDeviceFeatures2`/`VkPhysicalDeviceFeatures2` in the instance and
+device feature chain, which is the next feature-reporting job rather than a
+query job, so only `vkCmdResetQueryPool` exists and a pool slot is re-armed by a
+recorded reset. Query pool size is capped at 65,536 slots by Kniz, a limit with
+no 1.0 source that the refusal message names. An event created signaled is not
+available for the reason above. And because replay is synchronous, a timestamp
+cannot time work that a later submission will do — it times the replay, which
+is where the application asked for it; that is the same property that makes
+fences and availability answers immediate.
+
+M4's test (`tests/queries.cpp`) walks the chronologies rather than poking the
+objects. A fence starts unsignaled, times out on a wait nothing will satisfy,
+still reads unsignaled after the timeout, resets, and then signals again from a
+real submission. An event starts reset, sets idempotently, resets, has its state
+moved by a recorded `vkCmdResetEvent` and back by a recorded `vkCmdSetEvent`,
+and a recorded `vkCmdWaitEvents` on a set event submits without wedging — the
+divergence exercised end to end instead of only described. A fresh pool has no
+results; two timestamps written in one submission are nonzero and do not go
+backwards; the availability words are present and set; the queue's copy of the
+same results equals the host read; a recorded reset makes the slots unborn
+again, and a new write re-arms them. The occlusion half needs real draws, so the
+test builds a colour-plus-depth pass and two pipelines: one with the depth test
+off (every sample passes) and one with `VK_COMPARE_OP_NEVER` (no sample passes).
+An empty bracket counts 0; one full-area draw counts exactly 4096 samples for a
+64×64 target; two draws count 8192; and the NEVER pipeline contributes nothing
+while the ordinary draw next to it still counts. The depth attachment is not
+decoration: without one, GL treats the depth test as always passing, and the
+NEVER check counts every sample — the test caught exactly that, which is why the
+pass carries a D16 attachment cleared to 1.0. The refusals are asserted in the
+same recording that then submits: a timestamp begin, a second begin without an
+end, an end of a slot never begun, and a begin of a slot with pending results
+all record nothing, leave their slots unarmed, and do not stop the honest
+bracket after them.
+
 ## 4. Milestones
 
 | | Goal | Proves | Gate |
@@ -836,7 +977,7 @@ library.
 | **M3a** ✅ | Swapchain and presentation on an X11 window | WSI: surfaces, images the driver owns, and the one legitimate flip | presented frame matches the image |
 | **M3b** ✅ | Depth testing, depth writes, binary semaphores; `vkcube` runs | The pipeline state `vkcube` needs before it will draw | The nine-phase depth chain, and `vkcube` on screen |
 | **M3c** ✅ | Wayland surfaces (`VK_KHR_wayland_surface`) | WSI on a Wayland-only desktop, which several distributions ship as default | `vkcube` under Wayland, swapchain on a `wl_display` |
-| **M4** | Fences, events, timestamps, queries | Correctness and sync an indeterminate application assumes exists | sample suite runs |
+| **M4** ✅ | Fences, events, timestamps, queries | Correctness and sync an indeterminate application assumes exists | the fence, event and query chronologies, and the sample suite runs |
 | **M5** | The smooth tier: per-draw state diffs, descriptor dirty-tracking, persistent buffers | Something close to 60 fps *for the supported subset* — see §6 | a real Vulkan 1.0-subset game at vsync on this machine |
 | **M6** | Windows: WGL context backend, ICD manifest placement, CI build | The same driver on the other half of desktop users | `vkcube` on Windows through WGL, or through ANGLE where WGL is not honest |
 
@@ -1264,6 +1405,19 @@ slot, and `wl_registry.bind` is the `usun` quirk; opcode order is file order) ar
 the milestones the next Wayland task will reuse, and they were found the way
 everything else here is found: by the failures a compositor answers with, rather
 than by assuming.
+
+M4 is done: `tests/queries.cpp` walks the fence, event, timestamp and occlusion
+chronologies end to end, and the capability report that backs them is a live
+probe rather than a proc-pointer check. The milestone's own lessons are in
+§3.16; the ones the next milestone will reuse are the shape of a refusal and
+the shape of a capability. A refused recording command records nothing and the
+rest of the frame proceeds, which keeps the application's mistakes observable
+without taking its frame away. A capability is decided by asking the driver to
+produce a real value (a timestamp read that is nonzero after a drain), not by
+counting entry points, because both Mesa stacks resolve `glQueryCounter` and
+then, on one pname, answer `GL_INVALID_ENUM` anyway. Both are the same policy
+M0's live-context fix settled: ask the thing that will do the work, and report
+what it actually answered.
 
 ## 5. Windows
 

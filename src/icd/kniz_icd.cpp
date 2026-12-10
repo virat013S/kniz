@@ -40,6 +40,7 @@ std::atomic<uint32_t> g_live_instances{0};
 // raised to what the adapter actually offers.
 void fill_limits(VkPhysicalDeviceLimits& l) {
   std::memset(&l, 0, sizeof(l));
+  const gl::ContextInfo& gl_info = gl::info();
 
   l.maxImageDimension1D = 4096;
   l.maxImageDimension2D = 4096;
@@ -137,8 +138,12 @@ void fill_limits(VkPhysicalDeviceLimits& l) {
   l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT;
   l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
   l.maxSampleMaskWords = 1;
-  l.timestampComputeAndGraphics = VK_FALSE;
-  l.timestampPeriod = 0.0f;
+  // M4: GL timestamps come back in nanoseconds, which Vulkan's period is
+  // defined in, so the conversion is the identity.  Compute timestamps have
+  // no separate path that could disagree with graphics ones.
+  l.timestampComputeAndGraphics =
+      gl_info.timestamp_query_capable ? VK_TRUE : VK_FALSE;
+  l.timestampPeriod = gl_info.timestamp_query_capable ? 1.0f : 0.0f;
   l.maxClipDistances = 8;
   l.maxCullDistances = 8;
   l.maxCombinedClipAndCullDistances = 8;
@@ -199,18 +204,31 @@ void fill_properties(const PhysicalDevice& physical,
   p.sparseProperties = VkPhysicalDeviceSparseProperties{};
 }
 
-// Nothing is enabled yet.  Advertising a feature that silently does nothing is
-// the worst possible failure mode: the application stops taking its fallback
-// path and produces wrong output instead of refusing to start.  Features get
-// turned on one at a time, as they are implemented.
-void fill_features(VkPhysicalDeviceFeatures& f) { std::memset(&f, 0, sizeof(f)); }
+// M1 capabilities get filled as they arrive; M4's arrival is the query set.
+// Everything below occlusionQueryPrecise stays zero, including the
+// pipelineStatisticsQuery that M4 deliberately refuses -- GL's statistics
+// count a different thing than Vulkan's bits promise, and a driver that
+// handed back the wrong number creates corruption rather than an error.
+void fill_features(VkPhysicalDeviceFeatures& f) {
+  std::memset(&f, 0, sizeof(f));
+
+  const gl::ContextInfo& gl_info = gl::info();
+  // Precise means the count of samples that passed the depth test, which is
+  // literally what GL_SAMPLES_PASSED counts.
+  f.occlusionQueryPrecise = gl_info.occlusion_query_capable ? VK_TRUE : VK_FALSE;
+}
 
 void fill_queue_families(VkQueueFamilyProperties& q) {
   std::memset(&q, 0, sizeof(q));
   q.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
                  VK_QUEUE_TRANSFER_BIT;
   q.queueCount = 1;
-  q.timestampValidBits = 0;
+  // M4: a timestamp from GL's counters, whose width the driver itself
+  // reported (timestamp_bits).  Zero means the driver could not make
+  // timestamps available, and applications check before using them.
+  q.timestampValidBits = gl::info().timestamp_bits > 64
+                             ? 64
+                             : static_cast<uint32_t>(gl::info().timestamp_bits);
   q.minImageTransferGranularity = VkExtent3D{1, 1, 1};
 }
 

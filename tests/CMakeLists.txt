@@ -73,6 +73,15 @@ add_executable(kniz_wayland wayland.cpp)
 target_link_libraries(kniz_wayland PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
 target_compile_options(kniz_wayland PRIVATE -Wall -Wextra)
 
+# The M4 milestone test: fences, events, timestamps and queries.  The occlusion
+# half of it draws, using the depth test's fullscreen triangle so the expected
+# sample counts are pixel counts, and reuses the depth shaders the same way it
+# takes the shaders directory.
+add_executable(kniz_queries queries.cpp)
+
+target_link_libraries(kniz_queries PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
+target_compile_options(kniz_queries PRIVATE -Wall -Wextra)
+
 if(KNIZ_WERROR)
   target_compile_options(kniz_lifecycle PRIVATE -Werror)
   target_compile_options(kniz_compute PRIVATE -Werror)
@@ -83,6 +92,7 @@ if(KNIZ_WERROR)
   target_compile_options(kniz_present PRIVATE -Werror)
   target_compile_options(kniz_depth PRIVATE -Werror)
   target_compile_options(kniz_wayland PRIVATE -Werror)
+  target_compile_options(kniz_queries PRIVATE -Werror)
 endif()
 
 add_test(NAME lifecycle COMMAND kniz_lifecycle)
@@ -99,6 +109,8 @@ add_test(NAME present
   COMMAND kniz_present "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 add_test(NAME depth
   COMMAND kniz_depth "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+add_test(NAME queries
+  COMMAND kniz_queries "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 add_test(NAME wayland
   COMMAND kniz_wayland "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 

@@ -364,4 +364,75 @@ VKAPI_ATTR void VKAPI_CALL CmdClearAttachments(
     const VkClearAttachment* pAttachments, uint32_t rectCount,
     const VkClearRect* pRects);
 
+// ---------------------------------------------------------------------------
+// M4: events and query pools
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateEvent(VkDevice device,
+                                           const VkEventCreateInfo* pCreateInfo,
+                                           const VkAllocationCallbacks* pAllocator,
+                                           VkEvent* pEvent);
+
+VKAPI_ATTR void VKAPI_CALL DestroyEvent(VkDevice device, VkEvent event,
+                                        const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL GetEventStatus(VkDevice device, VkEvent event);
+
+VKAPI_ATTR VkResult VKAPI_CALL SetEvent(VkDevice device, VkEvent event);
+
+VKAPI_ATTR VkResult VKAPI_CALL ResetEvent(VkDevice device, VkEvent event);
+
+VKAPI_ATTR void VKAPI_CALL CmdSetEvent(VkCommandBuffer commandBuffer,
+                                       VkEvent event,
+                                       VkPipelineStageFlags stageMask);
+
+VKAPI_ATTR void VKAPI_CALL CmdResetEvent(VkCommandBuffer commandBuffer,
+                                         VkEvent event,
+                                         VkPipelineStageFlags stageMask);
+
+VKAPI_ATTR void VKAPI_CALL CmdWaitEvents(
+    VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent* pEvents,
+    VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
+    VkPipelineStageFlags dependencyFlags, uint32_t memoryBarrierCount,
+    const VkMemoryBarrier* pMemoryBarriers, uint32_t bufferMemoryBarrierCount,
+    const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+    uint32_t imageMemoryBarrierCount,
+    const VkImageMemoryBarrier* pImageMemoryBarriers);
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateQueryPool(
+    VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool);
+
+VKAPI_ATTR void VKAPI_CALL DestroyQueryPool(
+    VkDevice device, VkQueryPool queryPool,
+    const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL GetQueryPoolResults(
+    VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
+    uint32_t queryCount, size_t dataSize, void* pData, VkDeviceSize stride,
+    VkQueryResultFlags flags);
+
+VKAPI_ATTR void VKAPI_CALL CmdBeginQuery(VkCommandBuffer commandBuffer,
+                                         VkQueryPool queryPool,
+                                         uint32_t queryIndex);
+
+VKAPI_ATTR void VKAPI_CALL CmdEndQuery(VkCommandBuffer commandBuffer,
+                                       VkQueryPool queryPool,
+                                       uint32_t queryIndex);
+
+VKAPI_ATTR void VKAPI_CALL CmdResetQueryPool(VkCommandBuffer commandBuffer,
+                                             VkQueryPool queryPool,
+                                             uint32_t firstQuery,
+                                             uint32_t queryCount);
+
+VKAPI_ATTR void VKAPI_CALL CmdWriteTimestamp(VkCommandBuffer commandBuffer,
+                                             VkPipelineStageFlagBits pipelineStage,
+                                             VkQueryPool queryPool,
+                                             uint32_t queryIndex);
+
+VKAPI_ATTR void VKAPI_CALL CmdCopyQueryPoolResults(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
+    uint32_t queryCount, VkBuffer dstBuffer, VkDeviceSize dstOffset,
+    VkDeviceSize stride, VkQueryResultFlags flags);
+
 }  // namespace kniz

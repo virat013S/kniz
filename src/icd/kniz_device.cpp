@@ -147,6 +147,24 @@ const Entry kEntries[] = {
     // state to keep; see kniz_objects.h.
     {"vkCreateSemaphore", as_entry(CreateSemaphore)},
     {"vkDestroySemaphore", as_entry(DestroySemaphore)},
+    // Events, M4: the one 1.0 synchronisation object with host-visible state.
+    {"vkCreateEvent", as_entry(CreateEvent)},
+    {"vkDestroyEvent", as_entry(DestroyEvent)},
+    {"vkGetEventStatus", as_entry(GetEventStatus)},
+    {"vkSetEvent", as_entry(SetEvent)},
+    {"vkResetEvent", as_entry(ResetEvent)},
+    {"vkCmdSetEvent", as_entry(CmdSetEvent)},
+    {"vkCmdResetEvent", as_entry(CmdResetEvent)},
+    {"vkCmdWaitEvents", as_entry(CmdWaitEvents)},
+    // Query pools, M4: occlusion counts and timestamps.
+    {"vkCreateQueryPool", as_entry(CreateQueryPool)},
+    {"vkDestroyQueryPool", as_entry(DestroyQueryPool)},
+    {"vkGetQueryPoolResults", as_entry(GetQueryPoolResults)},
+    {"vkCmdBeginQuery", as_entry(CmdBeginQuery)},
+    {"vkCmdEndQuery", as_entry(CmdEndQuery)},
+    {"vkCmdResetQueryPool", as_entry(CmdResetQueryPool)},
+    {"vkCmdWriteTimestamp", as_entry(CmdWriteTimestamp)},
+    {"vkCmdCopyQueryPoolResults", as_entry(CmdCopyQueryPoolResults)},
 };
 
 }  // namespace
@@ -202,11 +220,13 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(
         ++enabled;
     }
     if (enabled > 0) {
-      // We advertise no optional features, so an application asking for one is
-      // either confused or being generous.  Proceeding is safe: a correct
-      // implementation checks vkGetPhysicalDeviceFeatures first.
-      KNIZ_DBG("application requested %zu optional feature(s); none are "
-               "advertised by this driver",
+      // M4 advertises and honours occlusionQueryPrecise.  Everything else in
+      // this struct is still refused at the entry point that would use it, so
+      // proceeding is safe for an application that checked
+      // vkGetPhysicalDeviceFeatures like a correct one does, and diagnostic
+      // rather than silent for one that did not.
+      KNIZ_DBG("application enabled %zu feature(s); occlusionQueryPrecise is "
+               "honoured, others refuse at their entry points",
                enabled);
     }
   }

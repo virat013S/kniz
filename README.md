@@ -111,12 +111,28 @@ Working today:
   hand-declared, and by `vkcube --wsi wayland`. One window system per context:
   a Wayland surface that arrives after an X11 window surface exists is refused
   with the reason, never quietly broken under the move.
+- Fences, events, timestamps and queries (M4): fences answer completion and
+  time out on a wait nothing will satisfy; events carry a real host-side boolean
+  that the host entry points and the recorded commands both move; occlusion
+  queries are `GL_SAMPLES_PASSED` brackets, so the sample counts are GL's own;
+  timestamps are `GL_TIMESTAMP` counters written in replay, with
+  `timestampPeriod` 1.0 and `timestampValidBits` 30. Verified by
+  `tests/queries.cpp`, which walks each chronology — a fence that times out,
+  resets and signals again; an event moved by recorded commands and an
+  already-set `vkCmdWaitEvents` that must not wedge; two timestamps that rise,
+  an availability read, a queue copy equal to the host read, and a recorded
+  reset that re-arms a slot; and exact occlusion counts (0, 4096, 8192) across
+  a real colour-plus-depth pass, where a NEVER pipeline contributes nothing.
+  The sync objects have no hidden state to approximate: submission is
+  synchronous, so availability is decidable at replay, but every number still
+  comes from a GL counter rather than a cached zero.
 
 Not implemented: the stencil test, the depth bounds test, depth clamping and
 depth bias, blending, multisampling, instancing, geometry and tessellation
 stages, dynamic uniform buffers, comparison samplers, anisotropic filtering, mip
-levels above 0, timeline semaphores, and every swapchain format
-but `VK_FORMAT_R8G8B8A8_UNORM`. Each is refused with a specific
+levels above 0, timeline semaphores, pipeline statistics queries,
+`VK_EXT_host_query_reset`, and every swapchain format but
+`VK_FORMAT_R8G8B8A8_UNORM`. Each is refused with a specific
 error at the point the application reveals it needs one, rather than accepted and
 silently ignored. Three refusals are permanent rather than pending, and all three
 are argued in [`docs/DESIGN.md`](docs/DESIGN.md):
@@ -128,10 +144,7 @@ are argued in [`docs/DESIGN.md`](docs/DESIGN.md):
 - `VK_PRESENT_MODE_MAILBOX_KHR` and `IMMEDIATE` — presentation is synchronous, so
   there is no queue to drop a frame from or to skip.
 
-Next is M4 — fences, events, timestamps and queries, the correctness and
-synchronisation an indeterminate application assumes is there — and then the two
-things the roadmap now names
-explicitly because they are the point for games: **M5, the smooth tier** — per-draw
+Next is **M5, the smooth tier** — per-draw
 state diffs, descriptor dirty-tracking, persistent buffers, program caching,
 converging on a real Vulkan 1.0-subset game at vsync on this 2013 iGPU — and
 **M6, Windows** (WGL or ANGLE contexts, registry/environment manifest
@@ -262,7 +275,7 @@ What is implemented
   Wayland surfaces                         yes  M3c (wl_egl_window; the context is on the application's wl_display)
   sRGB and BGRA swapchain formats          no   M3 refused on purpose
   MAILBOX and IMMEDIATE present modes      no   presentation is synchronous, see DESIGN.md
-  fences, queries, timestamps              no   M4
+  fences, queries, timestamps              yes  M4 (30-bit timestamps, see DESIGN.md)
 
   Images exist and their contents move correctly -- a buffer to image and
   back again returns the bytes it was given, a clear lands as the exact
@@ -337,7 +350,7 @@ Set `KNIZ_LOG=0..4` (`error`..`trace`) to control logging; the default is `2`.
 ctest --test-dir build --output-on-failure
 ```
 
-Nine tests, all driven through the **real Vulkan loader** rather than by calling
+Ten tests, all driven through the **real Vulkan loader** rather than by calling
 the ICD directly. That is deliberate: the most damaging class of ICD bug — a
 dispatchable object that does not reserve its first word for the loader's
 dispatch pointer — is invisible when the ICD is called directly, and produces a
@@ -470,13 +483,37 @@ See the note in [`docs/DESIGN.md`](docs/DESIGN.md).
   which exercises `wl_egl_window_resize`. An unmapped-role or a half-migrated
   context would fail a named check rather than misbehave.
 
+- `queries` — fences, events, timestamps, occlusion queries and their refusals
+  (M4). It first asks the physical device what it promises
+  (`occlusionQueryPrecise`, `timestampValidBits >= 30`), then checks the fence
+  chronology — a fresh unsignaled fence answers `VK_NOT_READY`, a wait on it
+  times out and leaves it unsignaled, a signaled fence resets, and a submitted
+  fence signals again — and the event chronology, including host set/reset
+  idempotence, a recorded `vkCmdResetEvent` and `vkCmdSetEvent` moving the
+  state, and a recorded `vkCmdWaitEvents` on an already-set event that must
+  submit without wedging. Timestamps are written twice in one submission and
+  must be nonzero and nondecreasing; the availability words must be set; a
+  `vkCmdCopyQueryPoolResults` into a mapped buffer must equal the host read;
+  and a recorded reset must return the slot to `VK_NOT_READY` before a new
+  write arms it. Occlusion needs real draws, so the test builds a 64×64
+  colour-plus-depth pass: one pipeline with the depth test disabled (all
+  samples pass) and one with `VK_COMPARE_OP_NEVER` (none pass). An empty
+  bracket counts 0, one full-area draw counts exactly 4096, two count 8192, and
+  the NEVER pipeline contributes nothing — the depth attachment is there
+  because GL's "no depth buffer" means "depth test always passes", which the
+  test found by counting all 4096 samples where it expected none. Recording-
+  time refusals run in a recording that still submits: a timestamp begin, a
+  second begin, an end without a begin and a begin on a pending slot each
+  record nothing and leave their slots unarmed; pipeline statistics are
+  refused at pool creation.
+
 The shaders the tests use are checked in twice: as GLSL, and as the compiled
 SPIR-V an application would actually submit. The command that regenerates each
 SPIR-V file is recorded at the top of the GLSL it came from
 (`tests/shaders/scale.comp`, the four that `draw` uses, the four that `uniform`
 uses, the four that `sampler` uses, the two that `present` and `wayland` reuse
-from `draw` and the two that `depth` uses), and the compiled forms are committed
-so that the test
+from `draw`, and the two that `depth` uses, which `queries` reuses too), and the
+compiled forms are committed so that the test
 suite does not depend on `glslangValidator` being installed.
 
 ## Layout
